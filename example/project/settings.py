@@ -1,7 +1,7 @@
 import os
 
 BASE_DIR = os.path.dirname(os.path.dirname(__file__))
-SECRET_KEY = "r269$heh9at2cot+5l$*$4&xzwsfbbg0&&^prr+e&oh)_4-+ga"
+SECRET_KEY = "r269$heh9at2cot+5l$*$4&xzwsfbbg0&&^prr+e&oh)_4-+ga"  # pragma: allowlist secret
 DEBUG = True
 LANGUAGE_CODE = "en-us"
 TIME_ZONE = "UTC"

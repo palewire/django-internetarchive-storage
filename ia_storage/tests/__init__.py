@@ -1,122 +1,154 @@
+"""Offline tests. Every call to the Internet Archive is replaced by a mock."""
+
 import io
-import os
-import time
-from urllib.parse import urljoin
+from pathlib import Path
+from unittest import mock
 
 from django.core.files.base import ContentFile, File
 from django.db import models
 from django.test import TestCase
-from django.utils.crypto import get_random_string
 
 from ia_storage.fields import InternetArchiveFileField
+from ia_storage.storage import InternetArchiveStorage
+
+IDENTIFIER = "test-item"
+NAME = "text.txt"
+PATH = f"{IDENTIFIER}/{NAME}"
+URL = f"https://archive.org/download/{PATH}"
 
 
 class TestModel(models.Model):
     data = InternetArchiveFileField()
 
 
-class InternetArchiveStorageTests(TestCase):
+class StorageTests(TestCase):
     def setUp(self):
-        self.this_dir = os.path.dirname(__file__)
+        self.storage = InternetArchiveStorage()
+        self.this_dir = Path(__file__).parent
 
-    def test_stringio(self):
-        suffix = get_random_string(12)
-        identifier = f"django-internetarchive-storage-test-upload-{suffix}"
-        name = "text.txt"
-        filename = os.path.join(identifier, name)
-        url = urljoin("https://archive.org/download/", filename)
-        content = "A string with the file content"
+    def test_url(self):
+        assert self.storage.url(PATH) == URL
 
-        # Upload the first object
-        obj = TestModel.objects.create()
-        obj.data.save(
-            identifier,
-            {name: io.StringIO(content)},
-            metadata=dict(
-                title=f"django-internetarchive-storage: Test upload {suffix}"
-            ),
-        )
-        self.assertEqual(obj.data.name, filename)
-        self.assertEqual(obj.data.url, url)
+    def test_exists(self):
+        with mock.patch("internetarchive.get_files", return_value=iter([object()])):
+            assert self.storage.exists(IDENTIFIER, NAME)
+        with mock.patch("internetarchive.get_files", return_value=iter([])):
+            assert not self.storage.exists(IDENTIFIER, NAME)
 
-        # Wait 120 seconds for the URL to show up on the web
-        print("Sleeping 120 seconds")
-        time.sleep(120)
+    def test_get_available_name(self):
+        with mock.patch("internetarchive.get_files", return_value=iter([])):
+            assert self.storage.get_available_name(IDENTIFIER, NAME) == PATH
+        with mock.patch("internetarchive.get_files", return_value=iter([object()])):
+            with self.assertRaises(FileExistsError):
+                self.storage.get_available_name(IDENTIFIER, NAME)
 
-        # Start checking stuff on the web
-        self.assertEqual(obj.data.size, 30)
-
-        obj.data.open()
-        self.assertEqual(obj.data.read().decode("utf-8"), content)
-        obj.data.close()
-
-        # Throw an error if an object is re-uploaded with the same name
-        with self.assertRaises(FileExistsError):
-            obj2 = TestModel.objects.create()
-            obj2.data.save(identifier, {name: io.StringIO(content)})
-
-        # Delete the file
-        obj.data.delete()
-
-    def test_file(self):
-        suffix = get_random_string(12)
-        identifier = f"django-internetarchive-storage-test-upload-{suffix}"
-        name = "text.txt"
-        filename = os.path.join(identifier, name)
-        url = urljoin("https://archive.org/download/", filename)
-        content = b"A string with the file content"
-
-        # Upload the first object
-        obj = TestModel.objects.create()
-        with open(os.path.join(self.this_dir, "text.txt")) as f:
-            obj.data.save(
-                identifier,
-                File(f),
-                metadata=dict(
-                    title=f"django-internetarchive-storage: Test upload {suffix}"
-                ),
+    def test_save_contentfile(self):
+        with (
+            mock.patch("internetarchive.get_files", return_value=iter([])),
+            mock.patch("internetarchive.upload") as upload,
+        ):
+            name = self.storage.save(
+                IDENTIFIER,
+                ContentFile(b"hello", name=NAME),
+                metadata={"title": "A title", "extra_metadata": {"foo": "bar"}},
             )
-        self.assertEqual(obj.data.name, filename)
-        self.assertEqual(obj.data.url, url)
+        assert name == PATH
+        args, kwargs = upload.call_args
+        assert args == (IDENTIFIER,)
+        assert list(kwargs["files"]) == [NAME]
+        assert kwargs["access_key"] == "fake-access-key"
+        assert kwargs["secret_key"] == "fake-secret-key"  # pragma: allowlist secret
+        # Passed-in metadata wins, and settings fill in the rest
+        assert kwargs["metadata"] == {
+            "collection": "test_collection",
+            "title": "A title",
+            "mediatype": "data",
+            "contributor": "palewire",
+            "creator": "palewire",
+            "publisher": "palewire/django-internetarchive-storage",
+            "subject": ["test"],
+            "foo": "bar",
+        }
 
-        # Wait 120 seconds for the URL to show up on the web
-        print("Sleeping 120 seconds")
-        time.sleep(120)
+    def test_save_file(self):
+        with (
+            mock.patch("internetarchive.get_files", return_value=iter([])),
+            mock.patch("internetarchive.upload") as upload,
+            (self.this_dir / NAME).open() as f,
+        ):
+            name = self.storage.save(IDENTIFIER, File(f))
+        assert name == PATH
+        assert list(upload.call_args.kwargs["files"]) == [NAME]
 
-        # Start checking stuff on the web
-        self.assertEqual(obj.data.size, 31)
+    def test_save_dict(self):
+        fileobj = io.StringIO("content")
+        with (
+            mock.patch("internetarchive.get_files", return_value=iter([])),
+            mock.patch("internetarchive.upload") as upload,
+        ):
+            name = self.storage.save(IDENTIFIER, {NAME: fileobj})
+        assert name == PATH
+        assert upload.call_args.kwargs["files"] == {NAME: fileobj}
 
-        obj.data.open()
-        self.assertEqual(obj.data.read().strip(), content)
-        obj.data.close()
+    def test_save_bad_input(self):
+        with self.assertRaises(ValueError):
+            self.storage.save(IDENTIFIER, "not a file")  # ty: ignore[invalid-argument-type]
 
-    def test_contentfile(self):
-        suffix = get_random_string(12)
-        identifier = f"django-internetarchive-storage-test-upload-{suffix}"
-        name = "text.txt"
-        filename = os.path.join(identifier, name)
-        url = urljoin("https://archive.org/download/", filename)
-        content = b"A string with the file content"
+    def test_save_existing_file_raises(self):
+        with (
+            mock.patch("internetarchive.get_files", return_value=iter([object()])),
+            mock.patch("internetarchive.upload") as upload,
+        ):
+            with self.assertRaises(FileExistsError):
+                self.storage.save(IDENTIFIER, ContentFile(b"hello", name=NAME))
+        upload.assert_not_called()
 
-        # Upload the first object
-        obj = TestModel.objects.create()
-        obj.data.save(
-            identifier,
-            ContentFile(content, name=name),
-            metadata=dict(
-                title=f"django-internetarchive-storage: Test upload {suffix}"
-            ),
+    def test_open(self):
+        response = mock.Mock(content=b"hello")
+        with mock.patch("requests.get", return_value=response) as get:
+            f = self.storage.open(PATH)
+            assert f.read() == b"hello"
+        get.assert_called_once_with(URL)
+
+    def test_size(self):
+        with mock.patch("urllib.request.urlopen", return_value=mock.Mock(length=30)):
+            assert self.storage.size(PATH) == 30
+
+    def test_delete(self):
+        with mock.patch("internetarchive.delete") as delete:
+            self.storage.delete(IDENTIFIER, NAME)
+        delete.assert_called_once_with(
+            IDENTIFIER,
+            NAME,
+            access_key="fake-access-key",
+            secret_key="fake-secret-key",  # noqa: S106  # pragma: allowlist secret
         )
-        self.assertEqual(obj.data.name, filename)
-        self.assertEqual(obj.data.url, url)
 
-        # Wait 120 seconds for the URL to show up on the web
-        print("Sleeping 120 seconds")
-        time.sleep(120)
 
-        # Start checking stuff on the web
-        self.assertEqual(obj.data.size, 30)
+class FieldTests(TestCase):
+    def test_save_and_delete(self):
+        obj = TestModel.objects.create()  # ty: ignore[missing-attribute]
+        with (
+            mock.patch("internetarchive.get_files", return_value=iter([])),
+            mock.patch("internetarchive.upload") as upload,
+        ):
+            obj.data.save(
+                IDENTIFIER, ContentFile(b"hello", name=NAME), metadata={"title": "T"}
+            )
+        upload.assert_called_once()
+        assert obj.data.name == PATH
+        assert obj.data.url == URL
+        obj.refresh_from_db()
+        assert obj.data.name == PATH
 
-        obj.data.open()
-        self.assertEqual(obj.data.read().strip(), content)
-        obj.data.close()
+        with mock.patch("internetarchive.delete") as delete:
+            obj.data.delete()
+        delete.assert_called_once()
+        obj.refresh_from_db()
+        assert not obj.data
+
+    def test_delete_empty_does_nothing(self):
+        obj = TestModel.objects.create()  # ty: ignore[missing-attribute]
+        with mock.patch("internetarchive.delete") as delete:
+            obj.data.delete()
+        delete.assert_not_called()
