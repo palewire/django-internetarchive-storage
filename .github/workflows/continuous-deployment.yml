@@ -1,142 +1,144 @@
-name: Test
+name: Testing and deployment
+
+permissions:
+  contents: read
+
 on:
   push:
+  pull_request:
   workflow_dispatch:
 
 jobs:
-  lint-python:
-    name: Lint
+  check:
+    name: Lint, format and type check
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      - id: checkout
+        name: Checkout
+        uses: actions/checkout@v7
         with:
-          python-version: '3.11'
-          cache: 'pipenv'
+          persist-credentials: false
 
-      - id: install-pipenv
-        name: Install pipenv
-        run: curl https://raw.githubusercontent.com/pypa/pipenv/master/get-pipenv.py | python
-        shell: bash
+      - id: install-uv
+        name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
 
-      - id: pipenv-install
+      - name: Install Python 3.13
+        run: uv python install 3.13
+
+      - id: install-python-dependencies
         name: Install Python dependencies
-        run: pipenv sync --dev
+        run: uv sync --locked --python 3.13
 
-      - id: run
-        name: Run
-        run: pipenv run flake8 ia_storage
+      - id: check
+        name: Run all checks
+        run: make check
 
   test-python:
     strategy:
+      fail-fast: false
       matrix:
-        python: ['3.7', '3.8', '3.9', '3.10', '3.11']
-        django: ['3.2', '4.2', '5.0']
-        exclude:
-        - python: '3.7'
-          django: '4.2'
-        - python: '3.7'
-          django: '5.0'
-        - python: '3.8'
-          django: '5.0'
-        - python: '3.9'
-          django: '5.0'
-    name: Test
+        python: ['3.12', '3.13', '3.14']
+    name: Test on Python ${{ matrix.python }}
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:latest
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: ia_storage
-        ports:
-          - 5432:5432
-        # needed because the postgres container does not provide a healthcheck
-        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+    steps:
+      - id: checkout
+        name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - id: install-uv
+        name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python ${{ matrix.python }}
+        run: uv python install ${{ matrix.python }}
+
+      - id: install-python-dependencies
+        name: Install Python dependencies
+        run: uv sync --locked --python ${{ matrix.python }}
+
+      - id: test
+        name: Run tests
+        run: make test
+
+  test-django-lts:
+    name: Test on Django 5.2 LTS
+    runs-on: ubuntu-latest
+    steps:
+      - id: checkout
+        name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - id: install-uv
+        name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - id: install-python-dependencies
+        name: Install Python dependencies
+        run: uv sync --locked --python 3.12
+
+      - id: test
+        name: Run tests against Django 5.2
+        run: uv run --with "django~=5.2.0" python runtests.py
+
+  build:
+    name: Build release candidate
+    runs-on: ubuntu-latest
+    needs: [check, test-python, test-django-lts]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-          cache: 'pipenv'
+      - id: setup-python
+        name: Setup Python
+        uses: hynek/setup-cached-uv@v2
 
-      - id: install-pipenv
-        name: Install pipenv
-        run: curl https://raw.githubusercontent.com/pypa/pipenv/master/get-pipenv.py | python
-        shell: bash
-
-      - id: pipenv-install
+      - id: install-python-dependencies
         name: Install Python dependencies
-        run: pipenv install internetarchive Django~=${{ matrix.django }} --python ${{ matrix.python }} --skip-lock
-        shell: bash
+        run: uv venv && uv pip install twine
 
-      - id: run
-        name: Run
-        run: pipenv run python setup.py test
-        shell: bash
-        env:
-            IA_STORAGE_ACCESS_KEY: ${{ secrets.IA_STORAGE_ACCESS_KEY }}
-            IA_STORAGE_SECRET_KEY: ${{ secrets.IA_STORAGE_SECRET_KEY }}
-
-  test-build:
-    name: Build Python package
-    runs-on: ubuntu-latest
-    needs: [test-python]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: 'pipenv'
-
-      - id: install-pipenv
-        name: Install pipenv
-        run: curl https://raw.githubusercontent.com/pypa/pipenv/master/get-pipenv.py | python
-        shell: bash
-
-      - id: pipenv-install
-        name: Install Python dependencies
-        run: pipenv sync --dev
-
-      - id: build
-        name: Build release
-        run: |
-            pipenv run python setup.py sdist
-            pipenv run python setup.py bdist_wheel
-            ls -l dist
+      - id: build-source
+        name: Build source release
+        run: uv build --sdist --wheel
         shell: bash
 
       - id: check
         name: Check release
-        run: pipenv run twine check dist/*
+        run: uv run twine check dist/*
         shell: bash
 
       - id: save
         name: Save artifact
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@v7
         with:
-          name: test-release-${{ github.run_number }}
+          name: release-candidate
           path: ./dist
           if-no-files-found: error
 
   tag-release:
     name: Tagged PyPI release
     runs-on: ubuntu-latest
-    needs: [test-build]
+    needs: [build]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags')
     steps:
       - id: fetch
         name: Fetch artifact
-        uses: actions/download-artifact@v2
+        uses: actions/download-artifact@v8
         with:
-          name: test-release-${{ github.run_number }}
+          name: release-candidate
           path: ./dist
 
       - id: publish
@@ -146,3 +148,4 @@ jobs:
           user: __token__
           password: ${{ secrets.PYPI_API_TOKEN }}
           verbose: true
+          verify-metadata: false

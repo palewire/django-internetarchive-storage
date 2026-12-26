@@ -4,10 +4,10 @@ A custom Django storage system for Internet Archive collections
 
 ## Installation
 
-Install the package from PyPI.
+Install the package from PyPI. It requires Python 3.12 or newer and Django 5.2 or newer.
 
 ```zsh
-pipenv install django-internetarchive-storage
+pip install django-internetarchive-storage
 ```
 
 ## Getting started
@@ -105,14 +105,20 @@ obj.data.save(
 
 ## Contributing
 
-Install dependencies for development
+Install dependencies for development and the pre-commit hooks. This uses [uv](https://docs.astral.sh/uv/).
 
 ```zsh
-pipenv install --dev
+make install
 ```
 
-Run tests
+Run the lint, format and type checks.
 
 ```zsh
-pipenv run python setup.py test
+make check
+```
+
+Run the tests. They replace every call to the Internet Archive with a mock, so they need no credentials and never upload anything.
+
+```zsh
+make test
 ```
